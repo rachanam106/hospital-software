@@ -69,3 +69,76 @@ export async function openFile(path: string) {
   window.open(url, '_blank', 'noopener')
   setTimeout(() => URL.revokeObjectURL(url), 60_000)
 }
+
+// --- Image upload --------------------------------------------------------
+// Vercel caps a request body at about 4.5 MB. Small files go to /upload/ in
+// batches that stay under that cap; larger files are sent in chunks through
+// upload-start / upload-chunk / upload-complete and assembled on the server.
+
+const BATCH_BYTES = 3 * 1024 * 1024
+const MAX_BATCH_FILES = 50
+
+export type UploadResult = {
+  accepted: { filename: string; instance_id: number; format: string; warnings?: string[] }[]
+  rejected: { filename: string; error: string }[]
+  study: any
+}
+
+async function collect(into: UploadResult, call: () => Promise<UploadResult>) {
+  try {
+    const r = await call()
+    into.accepted.push(...r.accepted); into.rejected.push(...r.rejected); into.study = r.study
+  } catch (x) {
+    const d = (x as ApiError).data as Partial<UploadResult> | undefined
+    if (d?.rejected) { into.rejected.push(...d.rejected); if (d.study) into.study = d.study }
+    else throw x
+  }
+}
+
+async function uploadLarge(studyId: number, file: File, series: string, onProgress?: (msg: string) => void) {
+  const base = `/radiology/studies/${studyId}`
+  const start = await api<{ upload_id: string; chunk_size: number; parts: number }>(`${base}/upload-start/`, {
+    body: { filename: file.name, size: file.size },
+  })
+  for (let i = 0; i < start.parts; i++) {
+    onProgress?.(`${file.name}: part ${i + 1} of ${start.parts}`)
+    const fd = new FormData()
+    fd.append('upload_id', start.upload_id)
+    fd.append('index', String(i))
+    fd.append('chunk', file.slice(i * start.chunk_size, (i + 1) * start.chunk_size), `${file.name}.part`)
+    let tries = 0
+    for (;;) {
+      try { await api(`${base}/upload-chunk/`, { form: fd }); break }
+      catch (x) { if (++tries >= 3 || (x as ApiError).status < 500) throw x }
+    }
+  }
+  onProgress?.(`${file.name}: validating`)
+  return api<UploadResult>(`${base}/upload-complete/`, { body: { upload_id: start.upload_id, series_description: series } })
+}
+
+export async function uploadImages(studyId: number, files: File[], series: string, onProgress?: (msg: string) => void) {
+  const out: UploadResult = { accepted: [], rejected: [], study: null }
+  const small = files.filter((f) => f.size <= BATCH_BYTES)
+  const large = files.filter((f) => f.size > BATCH_BYTES)
+  let batch: File[] = []
+  let bytes = 0
+  const flush = async () => {
+    if (!batch.length) return
+    const fd = new FormData()
+    batch.forEach((f) => fd.append('files', f))
+    if (series) fd.append('series_description', series)
+    onProgress?.(`Uploading ${batch.length} file(s)`)
+    await collect(out, () => api<UploadResult>(`/radiology/studies/${studyId}/upload/`, { form: fd }))
+    batch = []; bytes = 0
+  }
+  for (const f of small) {
+    if (batch.length && (bytes + f.size > BATCH_BYTES || batch.length >= MAX_BATCH_FILES)) await flush()
+    batch.push(f); bytes += f.size
+  }
+  await flush()
+  for (const f of large) {
+    try { await collect(out, () => uploadLarge(studyId, f, series, onProgress)) }
+    catch (x) { out.rejected.push({ filename: f.name, error: (x as Error).message }) }
+  }
+  return out
+}

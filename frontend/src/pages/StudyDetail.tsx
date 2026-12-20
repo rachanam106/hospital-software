@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
-import { api, openFile } from '../api'
+import { api, openFile, uploadImages } from '../api'
 import { useAuth } from '../auth'
 import { Badge, Card, DynamicField, ErrorBox, fmtDate, useAsync } from '../components/ui'
 import type { Field } from '../types'
@@ -29,6 +29,7 @@ function Uploader({ studyId, onDone }: { studyId: number; onDone: (s: any) => vo
   const [busy, setBusy] = useState(false)
   const [res, setRes] = useState<any>(null)
   const [err, setErr] = useState('')
+  const [progress, setProgress] = useState('')
   return (
     <Card title="Upload images">
       <div className="drop" onDragOver={(e) => e.preventDefault()} onDrop={(e) => { e.preventDefault(); setFiles([...e.dataTransfer.files]) }}>
@@ -39,11 +40,16 @@ function Uploader({ studyId, onDone }: { studyId: number; onDone: (s: any) => vo
       <label className="field"><span>Series description (for JPEG/PNG)</span><input value={series} onChange={(e) => setSeries(e.target.value)} placeholder="Uploaded images" /></label>
       <button disabled={!files.length || busy} onClick={async () => {
         setBusy(true); setErr(''); setRes(null)
-        const fd = new FormData(); files.forEach((f) => fd.append('files', f)); if (series) fd.append('series_description', series)
-        try { const r = await api(`/radiology/studies/${studyId}/upload/`, { form: fd }); setRes(r); onDone(r.study); setFiles([]) }
-        catch (x: any) { setErr(x.message); if (x.data?.rejected) setRes(x.data) }
-        finally { setBusy(false) }
+        try {
+          const r = await uploadImages(studyId, files, series, setProgress)
+          setRes(r); if (r.study) onDone(r.study)
+          if (r.accepted.length) setFiles([])
+          else setErr('No files were accepted.')
+        }
+        catch (x: any) { setErr(x.message) }
+        finally { setBusy(false); setProgress('') }
       }}>{busy ? 'Uploading…' : 'Upload & validate'}</button>
+      {busy && progress && <p className="small muted">{progress}</p>}
       <ErrorBox error={err} />
       {res && <ul className="small">
         {res.accepted?.map((a: any) => <li key={a.instance_id} className="ok-text">✓ {a.filename} ({a.format}){a.warnings?.map((w: string) => <div key={w} className="warn-text">⚠ {w}</div>)}</li>)}

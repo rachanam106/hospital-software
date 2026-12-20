@@ -1,4 +1,10 @@
+import math
+import uuid
+
+from django.conf import settings
 from django.contrib.auth import authenticate
+from django.core import signing
+from django.core.files.base import ContentFile
 from django.db import transaction
 from django.db.models import Q
 from django.http import FileResponse, Http404, HttpResponse
@@ -25,10 +31,15 @@ from .pdf import render_report_pdf
 from .serializers import (AISuggestionSerializer, ImagingInstanceSerializer, ImagingStudyDetailSerializer,
                           ImagingStudyListSerializer, RadiologyReportSerializer, ReleasedOnlyReportSerializer,
                           ReportDeliverySerializer, ReportVersionSerializer)
+from .blob_storage import read_all
 from .storage import image_storage
 from .templates import REPORT_TEMPLATES, suggest_template
 
 MAX_FILES_PER_UPLOAD = 200
+# Each chunk must fit, with multipart overhead, under Vercel's 4.5 MB request cap.
+UPLOAD_CHUNK_BYTES = 3 * 1024 * 1024
+UPLOAD_SALT = "radiology.chunked-upload"
+UPLOAD_TOKEN_MAX_AGE = 60 * 60
 
 
 class TemplateListView(APIView):
@@ -44,6 +55,8 @@ class ImagingStudyViewSet(TenantModelViewSet):
         "list": {Cap.IMAGING_VIEW}, "retrieve": {Cap.IMAGING_VIEW},
         "create": {Cap.IMAGING_UPLOAD}, "partial_update": {Cap.IMAGING_UPLOAD},
         "upload": {Cap.IMAGING_UPLOAD}, "cancel": {Cap.IMAGING_UPLOAD},
+        "upload_start": {Cap.IMAGING_UPLOAD}, "upload_chunk": {Cap.IMAGING_UPLOAD},
+        "upload_complete": {Cap.IMAGING_UPLOAD},
     }
     http_method_names = ["get", "post", "patch", "head", "options"]
 
@@ -91,25 +104,118 @@ class ImagingStudyViewSet(TenantModelViewSet):
         audit(request, "imaging_study.cancel", study)
         return Response(ImagingStudyListSerializer(study, context=self.get_serializer_context()).data)
 
-    @action(detail=True, methods=["post"], parser_classes=[MultiPartParser, FormParser])
-    def upload(self, request, pk=None):
-        """Upload one or more files (field name `files`). Each file is validated
-        independently; the response lists accepted and rejected files."""
+    def _uploadable_study(self):
         study = self.get_object()
         if study.status == ImagingStudy.Status.CANCELLED:
             raise ValidationError("Study is cancelled.")
+        return study
+
+    @action(detail=True, methods=["post"], parser_classes=[MultiPartParser, FormParser])
+    def upload(self, request, pk=None):
+        """Upload one or more files (field name `files`). Each file is validated
+        independently; the response lists accepted and rejected files.
+
+        On Vercel a request body is capped at about 4.5 MB, so the SPA sends
+        small files here in batches and larger files through the chunked
+        upload-start / upload-chunk / upload-complete actions below."""
+        study = self._uploadable_study()
         files = request.FILES.getlist("files")
         if not files:
             raise ValidationError({"files": "Attach at least one file."})
         if len(files) > MAX_FILES_PER_UPLOAD:
             raise ValidationError({"files": f"At most {MAX_FILES_PER_UPLOAD} files per upload."})
         series_description = (request.data.get("series_description") or "").strip()
+        return self._ingest(request, study, [(f.name[:255], f.read) for f in files], series_description)
 
-        accepted, rejected = [], []
-        for f in files:
-            name = f.name[:255]
+    # --- Chunked upload (for files larger than one request body) ------------
+    # The upload id is a signed token bound to this study and clinic, so no
+    # database table is needed and a chunk can't be attached to another study.
+
+    def _upload_token(self, study, token):
+        try:
+            data = signing.loads(token or "", salt=UPLOAD_SALT, max_age=UPLOAD_TOKEN_MAX_AGE)
+        except signing.BadSignature:
+            raise ValidationError({"upload_id": "Invalid or expired upload id."}) from None
+        if data.get("study") != study.id or data.get("clinic") != study.clinic_id:
+            raise ValidationError({"upload_id": "Upload id does not belong to this study."})
+        return data
+
+    @staticmethod
+    def _part_name(data, index):
+        return f"tmp_uploads/clinic_{data['clinic']}/{data['key']}/{index:05d}.part"
+
+    @action(detail=True, methods=["post"], url_path="upload-start")
+    def upload_start(self, request, pk=None):
+        study = self._uploadable_study()
+        filename = str(request.data.get("filename") or "").strip()[:255]
+        try:
+            size = int(request.data.get("size"))
+        except (TypeError, ValueError):
+            raise ValidationError({"size": "File size is required."}) from None
+        if not filename:
+            raise ValidationError({"filename": "File name is required."})
+        if size <= 0:
+            raise ValidationError({"size": "File is empty."})
+        limit = settings.MAX_UPLOAD_MB * 1024 * 1024
+        if size > limit:
+            raise ValidationError({"size": f"File is larger than {settings.MAX_UPLOAD_MB} MB."})
+        parts = math.ceil(size / UPLOAD_CHUNK_BYTES)
+        token = signing.dumps({"study": study.id, "clinic": study.clinic_id, "name": filename, "size": size,
+                               "parts": parts, "key": uuid.uuid4().hex}, salt=UPLOAD_SALT)
+        return Response({"upload_id": token, "chunk_size": UPLOAD_CHUNK_BYTES, "parts": parts},
+                        status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=["post"], url_path="upload-chunk", parser_classes=[MultiPartParser, FormParser])
+    def upload_chunk(self, request, pk=None):
+        study = self._uploadable_study()
+        data = self._upload_token(study, request.data.get("upload_id"))
+        try:
+            index = int(request.data.get("index"))
+        except (TypeError, ValueError):
+            raise ValidationError({"index": "Chunk index is required."}) from None
+        if not 0 <= index < data["parts"]:
+            raise ValidationError({"index": "Chunk index is out of range."})
+        chunk = request.FILES.get("chunk")
+        if chunk is None:
+            raise ValidationError({"chunk": "Attach the chunk."})
+        body = chunk.read()
+        expected = min(UPLOAD_CHUNK_BYTES, data["size"] - index * UPLOAD_CHUNK_BYTES)
+        if len(body) != expected:
+            raise ValidationError({"chunk": f"Chunk {index} should be {expected} bytes, got {len(body)}."})
+        storage = image_storage()
+        name = self._part_name(data, index)
+        if storage.exists(name):
+            storage.delete(name)  # a retried chunk replaces the earlier attempt
+        storage.save(name, ContentFile(body))
+        return Response({"index": index, "received": len(body)})
+
+    @action(detail=True, methods=["post"], url_path="upload-complete")
+    def upload_complete(self, request, pk=None):
+        study = self._uploadable_study()
+        data = self._upload_token(study, request.data.get("upload_id"))
+        series_description = (request.data.get("series_description") or "").strip()
+        storage = image_storage()
+        names = [self._part_name(data, i) for i in range(data["parts"])]
+        try:
             try:
-                parsed = parse_upload(name, f.read())
+                body = b"".join(read_all(storage, n) for n in names)
+            except (FileNotFoundError, OSError):
+                raise ValidationError({"upload_id": "Some chunks are missing; upload the file again."}) from None
+            if len(body) != data["size"]:
+                raise ValidationError({"upload_id": "Uploaded size does not match; upload the file again."})
+            return self._ingest(request, study, [(data["name"], lambda: body)], series_description)
+        finally:
+            for n in names:
+                try:
+                    storage.delete(n)
+                except Exception:  # noqa: BLE001 - cleanup is best effort
+                    pass
+
+    def _ingest(self, request, study, items, series_description):
+        accepted, rejected = [], []
+        for name, read in items:
+            try:
+                parsed = parse_upload(name, read())
                 inst = self._store_instance(study, parsed, name, series_description, request.user)
                 accepted.append({"filename": name, "instance_id": inst.id, "format": inst.file_format,
                                  "warnings": parsed.warnings})

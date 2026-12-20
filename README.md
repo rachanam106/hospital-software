@@ -32,7 +32,7 @@ frontend.
 | AI assist: suggestions stored for review, applied only by the radiologist, never auto-signed, recorded on the version | Done (offline template provider; pluggable) | `radiology/ai.py` |
 | Billing: service catalogue, bills, discount, issue, cash/UPI/card payments, partial payments, overpayment guard, PDF, summaries | Done + tested | `backend/billing/` |
 | Audit log (append-only, per clinic, admin-only view; logins, views of records, signing, payments...) | Done | `backend/audit/` |
-| Vercel → Render API proxy (same-origin, so cookies + CSRF just work) | Config done | `frontend/vercel.json` |
+| Single Vercel deploy: SPA + Django API on one domain, Neon Postgres, private Vercel Blob images, chunked uploads | Config done | `vercel.json`, `radiology/blob_storage.py` |
 
 ## Run locally
 
@@ -68,29 +68,73 @@ python manage.py bootstrap_clinic --clinic-name "My Clinic" --specialty radiolog
 cd backend && python manage.py test tests
 ```
 
-22 tests cover CSRF on login, forced password change, cross-tenant access,
+31 tests cover CSRF on login, forced password change, cross-tenant access,
 receptionist and billing restrictions, the appointment → queue → consultation
 flow, DICOM/PNG/JPEG validation and rejection, private image retrieval, the full
 report lifecycle (draft → AI suggest → sign → release → amend → re-sign →
-release, PDFs, immutability) and billing.
+release, PDFs, immutability), billing, and chunked uploads with the Vercel Blob
+storage backend.
 
-## Deploy (demo)
+## Deploy (demo): everything on Vercel
 
-**Backend on Render.** Use `render.yaml` (Blueprint) or create a Python web
-service with root `backend`, build `./build.sh`, start
-`gunicorn config.wsgi:application --bind 0.0.0.0:$PORT`. Set
-`DJANGO_CSRF_TRUSTED_ORIGINS` to your Vercel URL. Then in the Render shell run
-`python manage.py bootstrap_clinic ...` (or `seed_demo` for a demo).
+One Vercel project runs both halves on one domain, using
+[Vercel Services](https://vercel.com/docs/services) (configured in `vercel.json`
+at the repo root):
 
-**Frontend on Vercel.** Root `frontend`, framework Vite. Edit `vercel.json` and
-replace `YOUR-RENDER-SERVICE` with your Render hostname. The browser only talks
-to the Vercel origin; Vercel forwards `/api/*` to Render, so the session and CSRF
-cookies are first-party and no CORS setup is needed.
+* `web`: the Vite/React SPA from `frontend/`.
+* `api`: Django from `backend/`, as a Python function. `/api/*` and `/healthz/`
+  go to it, everything else to the SPA. Same origin, so session and CSRF
+  cookies are first-party and no CORS is needed.
+* Database: **Neon** Postgres (Vercel Marketplace). Migrations run on every
+  deploy (`backend/vercel_build.py`).
+* Images: a **private Vercel Blob** store. Functions have no persistent disk,
+  and a request body is capped at about 4.5 MB, so the SPA sends files larger
+  than 3 MB in 3 MB chunks (`upload-start` / `upload-chunk` / `upload-complete`)
+  and Django assembles, validates and stores them. Images are only ever
+  streamed through the authenticated, tenant-scoped views.
 
-**Storage caveat.** Render's free disk is ephemeral: uploaded images vanish on
-redeploy. For anything beyond a demo set `RADIOLOGY_STORAGE_BACKEND` to a
-private object store (e.g. `django-storages` S3) or attach a Render disk and set
-`PRIVATE_MEDIA_ROOT`.
+### One-time setup
+
+1. **Import the repo** at vercel.com/new. Leave Root Directory as the repo root
+   (Vercel reads `vercel.json` and builds both services). Don't deploy yet, or
+   let the first deploy fail; it needs the database.
+2. **Neon:** project → Storage → Create Database → Neon (free plan) → connect
+   it to all environments. This adds `DATABASE_URL` (pooled) and
+   `DATABASE_URL_UNPOOLED` (used for migrations).
+3. **Blob:** project → Storage → Create → Blob → access **Private** → connect
+   to all environments. This adds `BLOB_STORE_ID` (plus OIDC on Vercel).
+4. **Environment variables** (Settings → Environment Variables):
+
+   | Name | Value |
+   |---|---|
+   | `DJANGO_SECRET_KEY` | a long random string, e.g. `python -c "import secrets; print(secrets.token_urlsafe(50))"` |
+   | `DEMO_SEED` | `1` to create the synthetic demo clinic on deploy (skip for a real clinic) |
+   | `DEMO_PASSWORD` | your own password for the demo users (otherwise the public default is used) |
+   | `DJANGO_ALLOWED_HOSTS`, `DJANGO_CSRF_TRUSTED_ORIGINS` | only for a custom domain, e.g. `clinic.example.com` and `https://clinic.example.com` (`*.vercel.app` URLs work without these) |
+
+5. **Deploy** (Deployments → Redeploy). Open `https://<project>.vercel.app/healthz/`
+   to check the API, then sign in.
+
+To create a real first clinic instead of the demo, run the bootstrap against
+Neon from your computer:
+
+```bash
+npm i -g vercel && vercel link && vercel env pull backend/.env.local
+cd backend && set -a && . ./.env.local && set +a
+python manage.py bootstrap_clinic --clinic-name "My Clinic" --specialty radiology --username owner
+```
+
+### Notes and limits
+
+* `DEBUG` is off on Vercel unless `DJANGO_DEBUG=true`.
+* Function timeout is set to 60 s for the API (`vercel.json`).
+* Original DICOM downloads larger than 4.5 MB depend on Vercel streaming the
+  response; previews are small PNGs and always fit.
+* Run it locally like Vercel does with `vercel dev` from the repo root (set
+  `DJANGO_SECRET_KEY`; `DATABASE_URL` can point at your local Postgres, e.g.
+  `postgres://user:pass@localhost:5432/clinic`).
+* `render.yaml` is kept for a Render backend as an alternative; it is not
+  needed for the Vercel setup.
 
 ## API overview (`/api/v1/`)
 
@@ -106,7 +150,7 @@ private object store (e.g. `django-storages` S3) or attach a Render disk and set
 ## Roadmap (not done yet)
 
 1. OHIF viewer: add DICOMweb (QIDO/WADO) endpoints over the existing Study/Series/Instance model and embed OHIF.
-2. Durable private object storage for images, backups.
+2. Backups (images now live in private Vercel Blob on the Vercel deploy).
 3. A real AI provider behind `radiology/ai.py` (keeps the same human-review flow).
 4. Notifications (appointment reminders, report ready).
 5. Branch-level scoping (the `Branch` model exists).
