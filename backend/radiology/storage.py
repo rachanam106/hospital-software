@@ -2,9 +2,9 @@
 Private image storage. Files live outside any publicly served directory and
 are only streamed by authenticated, tenant-scoped views (FR-RAD-06, NFR 7.2).
 
-The demo deploy uses local disk (ephemeral on Render free tier). To move to
-durable object storage, set RADIOLOGY_STORAGE_BACKEND to a Django storage
-class (e.g. storages.backends.s3.S3Storage) with private ACLs.
+Local development uses disk under PRIVATE_MEDIA_ROOT. On Vercel the default is
+a private Vercel Blob store (radiology.blob_storage.VercelBlobStorage). Any other
+Django storage class can be set with RADIOLOGY_STORAGE_BACKEND.
 """
 from functools import lru_cache
 

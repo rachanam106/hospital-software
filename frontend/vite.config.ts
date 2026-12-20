@@ -2,8 +2,8 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 
 // The SPA always calls same-origin /api/... so session + CSRF cookies are
-// first-party. Locally Vite proxies to Django; on Vercel, vercel.json rewrites
-// /api/* to the Render backend.
+// first-party. Locally Vite proxies to Django; on Vercel, the root vercel.json
+// routes /api/* to the Django service on the same domain.
 export default defineConfig({
   plugins: [react()],
   server: {

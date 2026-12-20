@@ -20,7 +20,11 @@ def env_list(name: str, default: str = "") -> list[str]:
     return [v.strip() for v in os.environ.get(name, default).split(",") if v.strip()]
 
 
-DEBUG = env_bool("DJANGO_DEBUG", True)
+# Vercel sets VERCEL=1 in builds and functions. There, default to production
+# behaviour unless DJANGO_DEBUG says otherwise.
+ON_VERCEL = bool(os.environ.get("VERCEL"))
+
+DEBUG = env_bool("DJANGO_DEBUG", not ON_VERCEL)
 SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", "")
 if not SECRET_KEY:
     if not DEBUG:
@@ -31,6 +35,18 @@ ALLOWED_HOSTS = env_list("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1,testserver
 render_host = os.environ.get("RENDER_EXTERNAL_HOSTNAME")
 if render_host:
     ALLOWED_HOSTS.append(render_host)
+
+# Vercel: the deployment, branch and production hostnames are provided as env
+# vars, so the app works on every preview and production URL without edits.
+VERCEL_HOSTS = [h for h in (os.environ.get(k) for k in (
+    "VERCEL_URL", "VERCEL_BRANCH_URL", "VERCEL_PROJECT_PRODUCTION_URL")) if h]
+ALLOWED_HOSTS += VERCEL_HOSTS
+if ON_VERCEL:
+    ALLOWED_HOSTS.append(".vercel.app")
+    # Vercel's edge sets X-Forwarded-Host to the public hostname; the function
+    # itself may see an internal Host. Trusting it keeps CSRF origin checks and
+    # absolute URLs on the real domain.
+    USE_X_FORWARDED_HOST = True
 
 INSTALLED_APPS = [
     "django.contrib.admin",
@@ -83,12 +99,21 @@ TEMPLATES = [
 
 WSGI_APPLICATION = "config.wsgi.application"
 
+# DATABASE_URL: Neon (set by the Vercel Neon integration), Render, or a local
+# Postgres such as postgres://user:pass@localhost:5432/clinic. SQLite otherwise.
+# Serverless functions are short-lived, so on Vercel connections are not kept
+# open between requests; use Neon's pooled connection string there.
 DATABASES = {
     "default": dj_database_url.config(
         default=f"sqlite:///{BASE_DIR / 'db.sqlite3'}",
-        conn_max_age=600,
+        conn_max_age=0 if ON_VERCEL else 600,
+        conn_health_checks=True,
     )
 }
+if ON_VERCEL and "postgresql" in DATABASES["default"]["ENGINE"]:
+    # Neon's pooled endpoint (PgBouncer, transaction mode) can't hold
+    # server-side cursors across statements.
+    DATABASES["default"]["DISABLE_SERVER_SIDE_CURSORS"] = True
 if DATABASES["default"]["ENGINE"].endswith("sqlite3"):
     # Local dev only: wait for locks instead of failing under concurrent requests.
     DATABASES["default"]["CONN_MAX_AGE"] = 0
@@ -115,6 +140,12 @@ STATIC_ROOT = BASE_DIR / "staticfiles"
 # or media. They are streamed only through authenticated, tenant-scoped views.
 PRIVATE_MEDIA_ROOT = Path(os.environ.get("PRIVATE_MEDIA_ROOT", BASE_DIR / "private_media"))
 MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "50"))
+
+# Where medical images are kept. A dotted Django storage class; empty = local
+# disk under PRIVATE_MEDIA_ROOT. Vercel has no persistent disk, so there the
+# default is a PRIVATE Vercel Blob store (connect one to the project).
+RADIOLOGY_STORAGE_BACKEND = os.environ.get(
+    "RADIOLOGY_STORAGE_BACKEND", "radiology.blob_storage.VercelBlobStorage" if ON_VERCEL else "")
 DATA_UPLOAD_MAX_MEMORY_SIZE = MAX_UPLOAD_MB * 1024 * 1024
 FILE_UPLOAD_MAX_MEMORY_SIZE = 5 * 1024 * 1024
 
@@ -143,6 +174,7 @@ SESSION_COOKIE_SAMESITE = "Lax"
 CSRF_COOKIE_SAMESITE = "Lax"
 CSRF_COOKIE_HTTPONLY = False  # the SPA reads it to send X-CSRFToken
 CSRF_TRUSTED_ORIGINS = env_list("DJANGO_CSRF_TRUSTED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173")
+CSRF_TRUSTED_ORIGINS += [f"https://{h}" for h in VERCEL_HOSTS]
 CORS_ALLOWED_ORIGINS = env_list("DJANGO_CORS_ALLOWED_ORIGINS", "")
 CORS_ALLOW_CREDENTIALS = True
 
